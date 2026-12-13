@@ -1,0 +1,102 @@
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
+import { z } from 'zod';
+import { readFileSync, statSync } from 'node:fs';
+import { timingSafeEqual } from 'node:crypto';
+import { Store } from './store';
+
+type Principal = { id: string; token: string; role: 'project' | 'atlas'; projects: string[] };
+type Config = { principals: Principal[] };
+
+function loadConfig(path: string): Config {
+  const info = statSync(path);
+  if (!info.isFile() || (info.mode & 0o077) !== 0 || (typeof process.getuid === 'function' && info.uid !== process.getuid())) throw new Error('Gateway config must be an owner-only file owned by the current user');
+  const value: unknown = JSON.parse(readFileSync(path, 'utf8'));
+  if (!value || typeof value !== 'object' || !('principals' in value) || !Array.isArray(value.principals) || value.principals.length === 0) throw new Error('Gateway config requires principals');
+  const ids = new Set<string>(), tokens = new Set<string>();
+  const principals: Principal[] = value.principals.map((item: unknown) => {
+    if (!item || typeof item !== 'object' || !('id' in item) || !('token' in item) || !('role' in item) || !('projects' in item) || typeof item.id !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(item.id) || typeof item.token !== 'string' || !/^[A-Za-z0-9_-]{32,}$/.test(item.token) || (item.role !== 'project' && item.role !== 'atlas') || !Array.isArray(item.projects) || !item.projects.length || !item.projects.every((x: unknown) => typeof x === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(x))) throw new Error('Invalid gateway principal');
+    if (ids.has(item.id) || tokens.has(item.token)) throw new Error('Duplicate gateway principal or token');
+    if (item.role === 'project' && (item.projects.length !== 1 || item.projects[0] !== item.id)) throw new Error('Project principal ID must match its sole project scope');
+    ids.add(item.id); tokens.add(item.token);
+    return { id: item.id, token: item.token, role: item.role, projects: item.projects };
+  });
+  return { principals };
+}
+
+export function startGateway(configPath: string, port = 0) {
+  const config = loadConfig(configPath);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid port');
+  const server = Bun.serve({ hostname: '127.0.0.1', port, maxRequestBodySize: 65536, async fetch(request) {
+    const url = new URL(request.url);
+    const reply = (body: unknown, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
+    const host = `127.0.0.1:${server.port}`;
+    if (request.headers.get('host') !== host) return reply({ error: 'Invalid host' }, 403);
+    const origin = request.headers.get('origin');
+    if (origin && origin !== `http://${host}`) return reply({ error: 'Invalid origin' }, 403);
+    if (request.method === 'GET' && url.pathname === '/v1/health') return reply({ ok: true });
+    const authorization = request.headers.get('authorization') ?? '';
+    const supplied = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
+    const candidate = Buffer.from(supplied);
+    const principal = config.principals.find(p => { const expected = Buffer.from(p.token); return candidate.length === expected.length && timingSafeEqual(candidate, expected); });
+    if (!principal) return reply({ error: 'Unauthorized' }, 401);
+    if (url.pathname === '/mcp') {
+      const mcp = new McpServer({ name: 'pod', version: '0.1.0' });
+      // Tool calls return through the same authenticated HTTP handler as direct clients.
+      const call = async (path: string, method = 'GET', body?: unknown) => {
+        const result = await fetch(`http://${host}${path}`, { method, headers: { Authorization: authorization, ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
+        return { content: [{ type: 'text' as const, text: await result.text() }], isError: !result.ok };
+      };
+      for (const prefix of ['pod', 'fleet']) {
+        mcp.registerTool(`${prefix}_list_projects`, { description: 'List projects available to this identity', inputSchema: {} }, () => call('/v1/projects'));
+        mcp.registerTool(`${prefix}_get_project`, { description: 'Get a scoped project', inputSchema: { id: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/) } }, ({ id }) => call(`/v1/projects/${id}`));
+        if (principal.role === 'project') {
+          mcp.registerTool(`${prefix}_get_inbox`, { description: 'Read your project inbox', inputSchema: {} }, () => call(`/v1/agents/${principal.id}/inbox`));
+          mcp.registerTool(`${prefix}_send_message`, { description: 'Send a message from your project', inputSchema: { to: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/), subject: z.string().min(1).max(4096), body: z.string().min(1).max(60000) } }, data => call('/v1/messages', 'POST', data));
+          mcp.registerTool(`${prefix}_ack_message`, { description: 'Acknowledge a message received by your project', inputSchema: { id: z.string().uuid() } }, ({ id }) => call(`/v1/messages/${id}/ack`, 'POST'));
+        }
+      }
+      const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+      await mcp.connect(transport);
+      return transport.handleRequest(request);
+    }
+    if (request.method === 'POST' && url.pathname === '/v1/messages') {
+      if (principal.role !== 'project') return reply({ error: 'Forbidden' }, 403);
+      if (Number(request.headers.get('content-length') ?? '0') > 65536) return reply({ error: 'Request too large' }, 413);
+      let data: unknown;
+      try { const body = await request.text(); if (body.length > 65536) return reply({ error: 'Request too large' }, 413); data = JSON.parse(body); } catch { return reply({ error: 'Invalid request' }, 400); }
+      if (!data || typeof data !== 'object' || !('to' in data) || !('subject' in data) || !('body' in data) || typeof data.to !== 'string' || typeof data.subject !== 'string' || typeof data.body !== 'string' || !data.to || !data.subject || !data.body || 'from' in data) return reply({ error: 'Invalid request' }, 400);
+      const store = new Store();
+      try { return reply({ id: store.send(principal.id, data.to, data.subject, data.body) }, 201); }
+      catch { return reply({ error: 'Message rejected' }, 403); }
+      finally { store.close(); }
+    }
+    const ack = /^\/v1\/messages\/([a-f0-9-]+)\/ack$/.exec(url.pathname);
+    if (request.method === 'POST' && ack) {
+      if (principal.role !== 'project') return reply({ error: 'Forbidden' }, 403);
+      const store = new Store();
+      try { store.ack(ack[1]!, principal.id); return reply({ acknowledged: ack[1] }); }
+      catch { return reply({ error: 'Message not found' }, 404); }
+      finally { store.close(); }
+    }
+    if (request.method !== 'GET') return reply({ error: 'Not found' }, 404);
+    const store = new Store();
+    try {
+      const summary = (p: { id: string; name: string; state: string }) => ({ id: p.id, name: p.name, state: p.state });
+      if (url.pathname === '/v1/projects') return reply(store.projects().filter(p => principal.projects.includes(p.id)).map(summary));
+      const project = /^\/v1\/projects\/([a-z0-9-]+)(?:\/status)?$/.exec(url.pathname);
+      if (project) {
+        if (!principal.projects.includes(project[1]!)) return reply({ error: 'Forbidden' }, 403);
+        const item = store.project(project[1]!);
+        return item ? reply(summary(item)) : reply({ error: 'Not found' }, 404);
+      }
+      const inbox = /^\/v1\/agents\/([a-z0-9-]+)\/inbox$/.exec(url.pathname);
+      if (inbox) {
+        if (principal.role !== 'project' || inbox[1] !== principal.id) return reply({ error: 'Forbidden' }, 403);
+        return reply(store.messages(principal.id).filter(m => m.to === principal.id && (m.state === 'pending' || m.state === 'delivered')));
+      }
+      return reply({ error: 'Not found' }, 404);
+    } finally { store.close(); }
+  } });
+  return server;
+}

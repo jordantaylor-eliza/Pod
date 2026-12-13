@@ -1,0 +1,28 @@
+apiVersion: pod/v1alpha1
+kind: Project
+metadata:
+  id: example-project
+  name: Example Project
+spec:
+  reportsTo: atlas
+  orchestrator:
+    template: project-orchestrator
+    version: '0.1.0'
+    provider: codex
+  beat:
+    enabled: true
+    pollingInterval: 5m
+    preferWebhooks: true
+  integrations:
+    github:
+      repositories: [example/example-project]
+      credentialRef: github-example
+  execution:
+    maxConcurrentWorkers: 4
+    requireReview: true
+  policies:
+    allowProductionDeploy: false
+    allowProtectedBranchMerge: false
+    allowCrossProjectAccess: false
+  lifecycle:
+    desiredState: active
