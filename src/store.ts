@@ -2,9 +2,22 @@ import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
+import { createHash } from "node:crypto";
 
 export type Project = { id: string; name: string; manifest: string; state: "draft" | "provisioning" | "active" | "paused" | "degraded" | "archived" };
 export type Message = { id: string; from: string; to: string; subject: string; body: string; state: "pending" | "delivered" | "acknowledged" | "resolved" | "expired" | "failed"; createdAt: string; attempts: number };
+export type DeploymentResources = { repoId?: string; runId?: string; caller?: string };
+export type ProvisioningRun = { id: string; projectId: string; manifestHash: string; approvalId: string; state: "provisioning" | "active" | "degraded"; resources: string; error: string | null; owner: number; updatedAt: string };
+export type StoredEvent = { id: string; projectId: string; source: string; sourceId: string; occurredAt: string; receivedAt: string; payload: string };
+export type WorkerRun = { id: string; projectId: string; eventId: string; source: string; sourceId: string; taskId: string | null; dispatchId: string | null; runId: string; state: "queued" | "starting" | "running" | "succeeded" | "failed" | "unknown"; worktree: string | null; evidence: string | null };
+
+export function manifestHash(manifest: string): string { return createHash("sha256").update(manifest).digest("hex"); }
+
+const provisioningSelect = `SELECT id, project_id AS projectId, manifest_hash AS manifestHash, approval_id AS approvalId,
+  state, resources, error, owner, updated_at AS updatedAt FROM provisioning_runs`;
+const workerSelect = `SELECT w.id, t.project_id AS projectId, t.event_id AS eventId, t.source, t.source_id AS sourceId,
+  t.task_id AS taskId, w.dispatch_id AS dispatchId, w.run_id AS runId, w.state, w.worktree, w.evidence
+  FROM worker_runs w JOIN task_refs t ON t.id = w.task_ref_id`;
 
 function defaultDatabasePath(): string {
   const current = join(homedir(), ".pod", "pod.sqlite");
@@ -17,16 +30,22 @@ export class Store {
   constructor(path = defaultDatabasePath()) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.db = new Database(path, { create: true });
-    this.db.exec("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;");
-    this.db.exec(`CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, manifest TEXT NOT NULL, state TEXT NOT NULL);
+    this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;");
+    this.db.transaction(() => {
+      this.db.exec(`CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, manifest TEXT NOT NULL, state TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS dependencies (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), depends_on TEXT NOT NULL REFERENCES projects(id), description TEXT NOT NULL, state TEXT NOT NULL, UNIQUE(project_id, depends_on, description));
       CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), source TEXT NOT NULL, source_id TEXT NOT NULL, occurred_at TEXT NOT NULL, received_at TEXT NOT NULL, payload TEXT NOT NULL, UNIQUE(project_id, source, source_id, occurred_at));
       CREATE TABLE IF NOT EXISTS source_cursors (project_id TEXT NOT NULL REFERENCES projects(id), source TEXT NOT NULL, cursor TEXT NOT NULL, PRIMARY KEY(project_id, source));
-      CREATE TABLE IF NOT EXISTS approvals (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), action TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL);`);
-    const columns = this.db.query("PRAGMA table_info(messages)").all();
-    if (!columns.some(column => typeof column === "object" && column !== null && "name" in column && column.name === "attempts")) this.db.exec("ALTER TABLE messages ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0");
+      CREATE TABLE IF NOT EXISTS approvals (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), action TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, manifest_hash TEXT);
+      CREATE TABLE IF NOT EXISTS provisioning_runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), manifest_hash TEXT NOT NULL, approval_id TEXT NOT NULL REFERENCES approvals(id), state TEXT NOT NULL, resources TEXT NOT NULL, error TEXT, owner INTEGER NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS task_refs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), event_id TEXT NOT NULL REFERENCES events(id), source TEXT NOT NULL, source_id TEXT NOT NULL, task_id TEXT UNIQUE, UNIQUE(project_id, source, source_id));
+      CREATE TABLE IF NOT EXISTS worker_runs (id TEXT PRIMARY KEY, task_ref_id TEXT NOT NULL UNIQUE REFERENCES task_refs(id), run_id TEXT NOT NULL, dispatch_id TEXT UNIQUE, state TEXT NOT NULL, worktree TEXT, evidence TEXT);`);
+      const columns = (table: string) => this.db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().map(column => column.name);
+      if (!columns("messages").includes("attempts")) this.db.exec("ALTER TABLE messages ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0");
+      if (!columns("approvals").includes("manifest_hash")) this.db.exec("ALTER TABLE approvals ADD COLUMN manifest_hash TEXT");
+    }).immediate();
   }
   close() { this.db.close(); }
   audit(action: string, detail: string) { this.db.query("INSERT INTO audit_log(timestamp, action, detail) VALUES (?, ?, ?)").run(new Date().toISOString(), action, detail); }
@@ -36,20 +55,72 @@ export class Store {
     this.db.transaction(() => {
       const old = this.project(project.id);
       if (old?.state === "archived") throw new Error("Archived projects cannot be redeployed");
-      this.db.query("INSERT INTO projects(id, name, manifest, state) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, manifest=excluded.manifest").run(project.id, project.name, project.manifest, project.state);
+      if (old && old.manifest !== project.manifest) this.assertNoStartingOperation(old);
+      this.db.query(`INSERT INTO projects(id, name, manifest, state) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
+        name=excluded.name, manifest=excluded.manifest, state=CASE WHEN projects.manifest=excluded.manifest THEN projects.state ELSE 'draft' END`).run(project.id, project.name, project.manifest, project.state);
       this.audit("project.register", project.id);
-    })();
+    }).immediate();
   }
   setState(id: string, state: Project["state"]) {
     this.db.transaction(() => {
       const project = this.project(id);
       if (!project) throw new Error(`Unknown project: ${id}`);
       if (project.state === "archived") throw new Error("Archived projects cannot change state");
+      this.assertNoStartingOperation(project);
       if (state === "active" && project.state !== "paused") throw new Error("Only paused projects can be resumed");
       if (state === "paused" && project.state !== "active") throw new Error("Only active projects can be paused");
       this.db.query("UPDATE projects SET state=? WHERE id=?").run(state, id);
       this.audit(`project.${state}`, id);
-    })();
+    }).immediate();
+  }
+  private assertNoStartingOperation(project: Project) {
+    if (project.state === "provisioning" || this.workers(project.id).some(worker => worker.state === "starting")) throw new Error(`Project ${project.id} has an operation in progress`);
+  }
+  provisioningRuns(project: string) {
+    return this.db.query<ProvisioningRun, [string]>(`${provisioningSelect} WHERE project_id=? ORDER BY rowid DESC`).all(project);
+  }
+  beginDeployment(project: Project): { run: ProvisioningRun; unchanged: boolean } {
+    const outcome = this.db.transaction(() => {
+      const current = this.project(project.id);
+      const hash = manifestHash(project.manifest);
+      const approval = this.db.query<{ id: string; state: string }, [string, string]>(`SELECT id, state FROM approvals
+        WHERE project_id=? AND action='deploy' AND manifest_hash=? ORDER BY rowid DESC LIMIT 1`).get(project.id, hash);
+      if (!approval || approval.state !== "approved") {
+        this.audit("project.deploy.refused", JSON.stringify({ projectId: project.id, manifestHash: hash, approvalId: approval?.id, state: approval?.state ?? "missing" }));
+        return `Deployment requires an approved deploy request for ${project.id} and its current manifest (${approval?.state ?? "missing"})`;
+      }
+      if (!current || current.manifest !== project.manifest) throw new Error("Manifest changed before deployment started");
+      if (current.state === "paused" || current.state === "archived") throw new Error(`Cannot deploy ${current.state} project ${project.id}`);
+      const latest = this.provisioningRuns(project.id)[0];
+      if (current.state === "active" && latest?.state === "active" && latest.manifestHash === hash) return { run: latest, unchanged: true };
+      if (current.state === "provisioning" && latest) {
+        try { process.kill(latest.owner, 0); } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+            this.db.query("UPDATE provisioning_runs SET state='degraded', error=?, updated_at=? WHERE id=?").run("Provisioning process exited before recording its outcome", new Date().toISOString(), latest.id);
+          } else { throw error; }
+        }
+        if (this.provisioningRuns(project.id)[0]?.state === "provisioning") throw new Error(`Project ${project.id} is already provisioning`);
+      }
+      const run: ProvisioningRun = { id: crypto.randomUUID(), projectId: project.id, manifestHash: hash, approvalId: approval.id, state: "provisioning", resources: "{}", error: null, owner: process.pid, updatedAt: new Date().toISOString() };
+      this.db.query("INSERT INTO provisioning_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(run.id, run.projectId, run.manifestHash, run.approvalId, run.state, run.resources, run.error, run.owner, run.updatedAt);
+      this.db.query("UPDATE projects SET state='provisioning' WHERE id=?").run(project.id);
+      this.audit("project.deploy.start", run.id);
+      return { run, unchanged: false };
+    }).immediate();
+    if (typeof outcome === "string") throw new Error(outcome);
+    return outcome;
+  }
+  saveProvisioning(run: ProvisioningRun, resources: DeploymentResources, state: ProvisioningRun["state"] = "provisioning", error?: string) {
+    return this.db.transaction(() => {
+      const result = this.db.query("UPDATE provisioning_runs SET resources=?, state=?, error=?, updated_at=? WHERE id=? AND state='provisioning'")
+        .run(JSON.stringify(resources), state, error ?? null, new Date().toISOString(), run.id);
+      if (!result.changes) throw new Error("Provisioning run is no longer in progress");
+      if (state !== "provisioning") {
+        this.db.query("UPDATE projects SET state=? WHERE id=? AND state='provisioning'").run(state, run.projectId);
+        this.audit(`project.deploy.${state}`, run.id);
+      }
+      return this.provisioningRuns(run.projectId)[0]!;
+    }).immediate();
   }
   messages(project?: string): Message[] {
     const sql = "SELECT id, sender AS 'from', recipient AS 'to', subject, body, state, created_at AS createdAt, attempts FROM messages";
@@ -120,15 +191,55 @@ export class Store {
   }
   events(project?: string) {
     const sql = "SELECT id, project_id AS projectId, source, source_id AS sourceId, occurred_at AS occurredAt, received_at AS receivedAt, payload FROM events";
-    return project ? this.db.query(`${sql} WHERE project_id=? ORDER BY received_at, id`).all(project) : this.db.query(`${sql} ORDER BY received_at, id`).all();
+    return project ? this.db.query<StoredEvent, [string]>(`${sql} WHERE project_id=? ORDER BY received_at, id`).all(project) : this.db.query<StoredEvent, []>(`${sql} ORDER BY received_at, id`).all();
   }
-  approvals() { return this.db.query("SELECT id, project_id AS projectId, action, state, created_at AS createdAt FROM approvals ORDER BY created_at, id").all(); }
+  workers(project?: string): WorkerRun[] {
+    return project ? this.db.query<WorkerRun, [string]>(`${workerSelect} WHERE t.project_id=? ORDER BY w.rowid`).all(project) : this.db.query<WorkerRun, []>(`${workerSelect} ORDER BY w.rowid`).all();
+  }
+  reserveWorker(project: Project, event: StoredEvent, runId: string, limit: number): { id: string; taskId: string | null; retryOf?: string } | undefined {
+    return this.db.transaction(() => {
+      const current = this.project(project.id);
+      if (current?.state !== "active" || current.manifest !== project.manifest) throw new Error(`Dispatch requires an active deployment of ${project.id}`);
+      const workers = this.workers(project.id);
+      if (workers.filter(worker => ["starting", "running", "unknown"].includes(worker.state)).length >= limit) return;
+      const queued = workers.find(worker => worker.source === event.source && worker.sourceId === event.sourceId && worker.state === "queued" && worker.runId === runId);
+      if (queued) {
+        this.db.query("UPDATE worker_runs SET state='starting', evidence=NULL WHERE id=?").run(queued.id);
+        return { id: queued.id, taskId: queued.taskId, retryOf: queued.dispatchId ?? undefined };
+      }
+      const ref = crypto.randomUUID(), id = crypto.randomUUID();
+      const inserted = this.db.query(`INSERT INTO task_refs(id, project_id, event_id, source, source_id)
+        SELECT ?, project_id, id, source, source_id FROM events e WHERE id=? AND project_id=? AND NOT EXISTS (
+          SELECT 1 FROM events newer WHERE newer.project_id=e.project_id AND newer.source=e.source AND newer.source_id=e.source_id AND newer.occurred_at>e.occurred_at
+        ) ON CONFLICT(project_id, source, source_id) DO NOTHING`).run(ref, event.id, project.id);
+      if (!inserted.changes) return;
+      this.db.query("INSERT INTO worker_runs(id, task_ref_id, run_id, state) VALUES (?, ?, ?, 'starting')").run(id, ref, runId);
+      this.audit("worker.reserve", id);
+      return { id, taskId: null };
+    }).immediate();
+  }
+  recordNativeTask(workerId: string, taskId: string) {
+    this.db.query("UPDATE task_refs SET task_id=? WHERE id=(SELECT task_ref_id FROM worker_runs WHERE id=?)").run(taskId, workerId);
+  }
+  startWorker(id: string, dispatchId: string, worktree: string | null) {
+    this.db.transaction(() => {
+      this.db.query("UPDATE worker_runs SET dispatch_id=?, worktree=?, state='running' WHERE id=? AND state='starting'").run(dispatchId, worktree, id);
+      this.audit("worker.dispatch", id);
+    }).immediate();
+  }
+  settleWorker(id: string, state: "queued" | "succeeded" | "failed" | "unknown", evidence: unknown) {
+    this.db.transaction(() => {
+      const result = this.db.query("UPDATE worker_runs SET state=?, evidence=? WHERE id=? AND state IN ('starting', 'running', 'unknown')").run(state, JSON.stringify(evidence), id);
+      if (result.changes) this.audit(`worker.${state}`, id);
+    }).immediate();
+  }
+  approvals() { return this.db.query("SELECT id, project_id AS projectId, action, state, created_at AS createdAt, manifest_hash AS manifestHash FROM approvals ORDER BY created_at, id").all(); }
   requestApproval(project: string, action: string): string {
     const id = crypto.randomUUID();
     this.db.transaction(() => {
       const record = this.project(project);
       if (!record || record.state === "archived") throw new Error("Project must exist and not be archived");
-      this.db.query("INSERT INTO approvals VALUES (?, ?, ?, 'pending', ?)").run(id, project, action, new Date().toISOString());
+      this.db.query("INSERT INTO approvals(id, project_id, action, state, created_at, manifest_hash) VALUES (?, ?, ?, 'pending', ?, ?)").run(id, project, action, new Date().toISOString(), action === "deploy" ? manifestHash(record.manifest) : null);
       this.audit("approval.request", id);
     }).immediate();
     return id;

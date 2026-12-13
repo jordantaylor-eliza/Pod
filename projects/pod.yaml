@@ -1,0 +1,30 @@
+apiVersion: pod/v1alpha1
+kind: Project
+metadata:
+  id: pod
+  name: Pod
+spec:
+  reportsTo: atlas
+  orchestrator:
+    template: project-orchestrator
+    version: '0.1.0'
+    provider: codex
+    model: gpt-6.1-terra
+  beat:
+    enabled: true
+    pollingInterval: 1m
+    preferWebhooks: false
+  integrations:
+    github:
+      repositories: [mr-j90/Pod]
+      credentialRef: github-cli
+      issueTitlePrefix: '[pod-e2e]'
+  execution:
+    maxConcurrentWorkers: 1
+    requireReview: true
+  policies:
+    allowProductionDeploy: false
+    allowProtectedBranchMerge: false
+    allowCrossProjectAccess: false
+  lifecycle:
+    desiredState: active
