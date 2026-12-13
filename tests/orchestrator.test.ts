@@ -146,7 +146,7 @@ test("dispatch records an event, native task and worker evidence and enforces th
   } finally { store.close(); }
 });
 
-test.skip("dispatch gives the only worker slot to the first inserted issue when receipt times tie (red-test-AC-1, red-test-AC-2)", async () => {
+test("dispatch gives the only worker slot to the first inserted issue when receipt times tie", async () => {
   const { store, adapter, deploy, approve, issue } = fixture();
   const randomUUID = spyOn(crypto, "randomUUID");
   try {
