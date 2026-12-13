@@ -106,13 +106,13 @@ Provision within five minutes after prerequisites; webhook ingestion under five 
 ## POC acceptance criteria
 - [ ] Atlas discovers two projects automatically.
 - [ ] Both projects provision from one reusable template with independent orchestrators and logical Beats.
-- [ ] Beat detects an issue and emits a normalized event.
-- [ ] Orchestrator creates a native Orca task, dispatches a worker and receives evidence of completion.
+- [x] Beat detects an issue and emits a normalized event.
+- [x] Orchestrator creates a native Orca task, dispatches a worker and receives evidence of completion.
 - [ ] Projects exchange durable messages and resolve a cross-project dependency.
 - [ ] Atlas produces a consolidated briefing.
 - [ ] Unauthorized cross-project access is rejected.
 - [ ] Pending messages survive restart.
-- [ ] Reapplying a manifest creates no duplicate resources.
+- [x] Reapplying a manifest creates no duplicate resources.
 - [ ] Pausing one project does not affect another.
 - [ ] Third project provisions through the same workflow.
 
@@ -126,4 +126,4 @@ Provision within five minutes after prerequisites; webhook ingestion under five 
 6. Validate recovery, isolation, performance and upgrades.
 
 ## Open questions / blockers
-Verify programmatic bot creation, dormant bot invocation, native task access, automation provisioning, execution event subscriptions, credential isolation, unattended hosting, template upgrades without memory loss and experimental feature stability. No live Orca integration or local Mac repository has been verified. All stack and schema choices are proposed defaults.
+The Pod manifest was deployed and reapplied on the local Orca runtime. Beat detected the [live GitHub issue](https://github.com/mr-j90/Pod/issues/1), and the project Run dispatched Codex and recorded its completion report. Orca's CLI bot creation requires owner acceptance in the app. Dormant bot invocation, automation provisioning, execution event subscriptions, credential isolation, unattended hosting, and template upgrades still need verification. The stack and schema choices above are proposed defaults.

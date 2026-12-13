@@ -2,6 +2,7 @@ export interface GithubIssue {
   sourceId: string;
   number: number;
   title: string;
+  body?: string;
   state: 'open' | 'closed';
   url: string;
   updatedAt: string;
@@ -54,11 +55,11 @@ export async function pollGithubIssues(options: GithubPollOptions): Promise<{ is
     for (const item of data) {
       if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('Invalid GitHub issue');
       if ('pull_request' in item) continue;
-      const { id, number, title, state, html_url, updated_at } = item;
+      const { id, number, title, body, state, html_url, updated_at } = item;
       if (!Number.isSafeInteger(id) || !Number.isSafeInteger(number) || typeof title !== 'string' || (state !== 'open' && state !== 'closed') || typeof html_url !== 'string' || typeof updated_at !== 'string' || !Number.isFinite(Date.parse(updated_at))) throw new Error('Invalid GitHub issue fields');
       const updated = Date.parse(updated_at);
       latest = Math.max(latest ?? updated, updated);
-      issues.push({ sourceId: String(id), number, title, state, url: html_url, updatedAt: new Date(updated).toISOString() });
+      issues.push({ sourceId: String(id), number, title, ...(typeof body === 'string' ? { body } : {}), state, url: html_url, updatedAt: new Date(updated).toISOString() });
     }
     const hasNext = hasNextPage(response.headers.get('link'));
     if (!hasNext) return { issues, cursor: latest === undefined ? undefined : new Date(latest).toISOString() };

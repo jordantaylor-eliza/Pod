@@ -1,6 +1,9 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { isAbsolute } from 'node:path';
+import { dirname, isAbsolute, resolve } from 'node:path';
+import { constants } from 'node:fs';
+import { lstat, open, realpath } from 'node:fs/promises';
+import type { DeploymentResources, WorkerRun } from './store';
 
 const execFileAsync = promisify(execFile);
 
@@ -9,7 +12,7 @@ export type OrcaCommandRunner = (args: readonly string[]) => Promise<string>;
 export type OrcaOperation = 'provisionProject' | 'ensureBot' | 'invokeBot' | 'ensureTask' | 'dispatchWorker' | 'ensureAutomation' | 'getExecutionStatus' | 'cancelExecution';
 
 export class OrcaAdapterError extends Error {
-  constructor(public readonly code: 'unavailable' | 'invalid_response' | 'unsupported', message: string) {
+  constructor(public readonly code: 'unavailable' | 'invalid_response' | 'unsupported' | 'worker_preflight', message: string) {
     super(message);
     this.name = 'OrcaAdapterError';
   }
@@ -23,16 +26,16 @@ export interface OrcaHealth {
   runtimeCapabilities: string[];
 }
 
-const unsupported: OrcaOperation[] = ['provisionProject', 'ensureBot', 'invokeBot', 'ensureTask', 'dispatchWorker', 'ensureAutomation', 'getExecutionStatus', 'cancelExecution'];
+const unsupported: OrcaOperation[] = ['ensureBot', 'invokeBot', 'ensureAutomation', 'cancelExecution'];
 
 async function defaultRunner(): Promise<string> {
   // Do not invoke a shell or accept caller-supplied commands.
-  const { stdout } = await execFileAsync(process.env.ORCA_CLI_COMMAND || (process.env.ORCA_DEV_REPO_ROOT ? 'orca-dev' : process.platform === 'linux' ? 'orca-ide' : 'orca'), ['status', '--json'], { timeout: 10_000, maxBuffer: 1024 * 1024 });
+  const { stdout } = await execFileAsync(process.env.ORCA_CLI_COMMAND || (process.env.ORCA_DEV_REPO_ROOT ? 'orca-dev' : process.platform === 'linux' ? 'orca-ide' : 'orca'), ['status', '--environment', 'local', '--json'], { timeout: 10_000, maxBuffer: 1024 * 1024 });
   return stdout;
 }
 
 async function defaultCommandRunner(args: readonly string[]): Promise<string> {
-  const { stdout } = await execFileAsync(process.env.ORCA_CLI_COMMAND || (process.env.ORCA_DEV_REPO_ROOT ? 'orca-dev' : process.platform === 'linux' ? 'orca-ide' : 'orca'), [...args], { timeout: 30_000, maxBuffer: 1024 * 1024 });
+  const { stdout } = await execFileAsync(process.env.ORCA_CLI_COMMAND || (process.env.ORCA_DEV_REPO_ROOT ? 'orca-dev' : process.platform === 'linux' ? 'orca-ide' : 'orca'), [...args], { timeout: 70_000, maxBuffer: 8 * 1024 * 1024 });
   return stdout;
 }
 
@@ -49,6 +52,10 @@ export interface OrcaNativeConfig {
 
 export interface OrcaNativeReceipt { ok: true; result: Record<string, unknown> }
 export interface OrcaProject { id: string; name: string }
+export type ProjectResources = Required<DeploymentResources>;
+export type ProvisionInput = { projectId: string; repository: string; path: string };
+export type WorkerEvidence = { kind: 'worker_done' | 'worker_report' | 'worker_failure'; report: unknown };
+export const workerReport = '.pod-worker-result.json';
 
 function required(value: string, name: string, limit = 512, multiline = false): string {
   if (typeof value !== 'string' || !value.trim() || value.length > limit || value.startsWith('-') || (multiline ? /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/ : /[\u0000-\u001f]/).test(value)) throw new Error(`Invalid ${name}`);
@@ -59,8 +66,46 @@ function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+function entity(value: unknown, label: string): Record<string, unknown> {
+  if (!record(value)) throw new OrcaAdapterError('invalid_response', `Orca returned no ${label}`);
+  return value;
+}
+
+function rows(value: unknown, label: string): Record<string, unknown>[] {
+  if (!Array.isArray(value)) throw new OrcaAdapterError('invalid_response', `Orca returned no ${label}`);
+  return value.map(row => entity(row, label));
+}
+
+function field(value: Record<string, unknown>, key: string): string {
+  if (typeof value[key] !== 'string' || !value[key]) throw new OrcaAdapterError('invalid_response', `Orca returned no ${key}`);
+  return value[key];
+}
+
+async function commandResult(runner: OrcaCommandRunner, args: string[]): Promise<Record<string, unknown>> {
+  let output: string;
+  try { output = await runner([...args, '--environment', 'local', '--json']); } catch (error) {
+    const stdout = (error as { stdout?: unknown }).stdout;
+    if (typeof stdout !== 'string' || !stdout.trim()) throw new OrcaAdapterError('unavailable', `Orca ${args.slice(0, 2).join(' ')} failed without a receipt; inspect Orca before retrying`);
+    output = stdout;
+  }
+  let response: unknown;
+  try { response = JSON.parse(output); } catch { throw new OrcaAdapterError('invalid_response', `Orca ${args.slice(0, 2).join(' ')} returned invalid JSON`); }
+  if (record(response) && response.ok === true && record(response.result)) return response.result;
+  if (record(response) && record(response.error)) {
+    const { code } = response.error;
+    throw new OrcaAdapterError(typeof code === 'string' && /unsupported|unknown_command/.test(code) ? 'unsupported' : 'unavailable', `Orca ${args.slice(0, 2).join(' ')}: ${String(code)} ${String(response.error.message ?? '')}`);
+  }
+  throw new OrcaAdapterError('invalid_response', `Orca ${args.slice(0, 2).join(' ')} returned no result`);
+}
+
+function titledTabs(node: unknown, title: string): string[] {
+  if (!record(node)) return [];
+  if (Array.isArray(node.tabs)) return rows(node.tabs, 'terminal tabs').filter(tab => tab.title === title).map(tab => field(tab, 'tabId'));
+  return [...titledTabs(node.first, title), ...titledTabs(node.second, title), ...(Array.isArray(node.children) ? node.children.flatMap(child => titledTabs(child, title)) : [])];
+}
+
 export class OrcaAdapter {
-  constructor(private readonly runStatus: OrcaStatusRunner = defaultRunner, private readonly native?: OrcaNativeConfig, private readonly runProjectList: OrcaStatusRunner = async () => defaultCommandRunner(['project', 'list', '--environment', 'local', '--json'])) {}
+  constructor(private readonly runStatus: OrcaStatusRunner = defaultRunner, private readonly native?: OrcaNativeConfig, private readonly runProjectList: OrcaStatusRunner = async () => defaultCommandRunner(['project', 'list', '--environment', 'local', '--json']), private readonly execute: OrcaCommandRunner = defaultCommandRunner) {}
 
   async health(): Promise<OrcaHealth> {
     let output: string;
@@ -84,7 +129,9 @@ export class OrcaAdapter {
   async discoverCapabilities() {
     const health = await this.health();
     const adapter = Object.fromEntries(unsupported.map(name => [name, false])) as Record<OrcaOperation, boolean>;
-    return { adapter: { health: true, discoverCapabilities: true, listProjects: true, ...adapter }, runtimeCapabilities: health.runtimeCapabilities, appVersion: health.appVersion };
+    const orchestration = health.reachable && health.runtimeCapabilities.includes('orchestration.contract.v1');
+    const provisionProject = orchestration && health.runtimeCapabilities.includes('project-host-setup.v1');
+    return { adapter: { health: true, discoverCapabilities: true, listProjects: true, ...adapter, provisionProject, ensureTask: orchestration, dispatchWorker: orchestration && health.runtimeCapabilities.includes('worktree.create-idempotency.v1'), getExecutionStatus: orchestration }, runtimeCapabilities: health.runtimeCapabilities, appVersion: health.appVersion };
   }
 
   async listProjects(): Promise<OrcaProject[]> {
@@ -150,12 +197,143 @@ export class OrcaAdapter {
     return this.nativeCall(args);
   }
 
-  provisionProject(): never { return this.unsupported('provisionProject'); }
+  private command(...args: string[]) { return commandResult(this.execute, args); }
+
+  async provisionProject(input: ProvisionInput, save: (resources: DeploymentResources) => void): Promise<ProjectResources> {
+    const { projectId, repository } = input;
+    const path = await realpath(input.path);
+    const git = async (...args: string[]) => (await execFileAsync('git', ['-C', path, ...args], { timeout: 5000 })).stdout.trim();
+    const origin = await git('config', '--local', '--get', 'remote.origin.url');
+    const identity = /^https:\/\/github\.com\/([^/?#]+\/[^/?#]+)$|^(?:ssh:\/\/git@github\.com\/|git@github\.com:)([^/]+\/[^/]+)$/i.exec(origin);
+    if (await git('rev-parse', '--show-toplevel') !== path || (identity?.[1] ?? identity?.[2])?.replace(/\.git$/i, '').toLowerCase() !== repository.toLowerCase()) {
+      throw new Error(`POD_ORCA_REPO_PATH must name a checkout with a canonical GitHub origin for ${repository}`);
+    }
+    const matches = rows((await this.command('repo', 'list')).repos, 'repos').filter(repo => repo.path === path || (record(repo.gitRemoteIdentity) && repo.gitRemoteIdentity.canonicalKey === `github.com/${repository.toLowerCase()}`));
+    if (matches.length > 1 || (matches.length === 1 && matches[0].path !== path)) throw new Error(`Use the checkout already registered in Orca for ${repository}`);
+    const repo = matches[0] ?? entity((await this.command('repo', 'add', '--path', path, '--kind', 'git')).repo, 'repo');
+    const repoId = field(repo, 'id');
+    save({ repoId });
+    const worktree = `id:${repoId}::${path}`;
+    const title = `Pod: ${projectId}`;
+    const terminalList = await this.command('terminal', 'list', '--worktree', worktree, '--include-visual-layouts');
+    if (terminalList.truncated === true) throw new Error('Orca coordinator terminal listing was truncated');
+    const tabIds = rows(terminalList.visualLayouts, 'terminal layouts').flatMap(layout => titledTabs(layout.root, title));
+    const terminals = rows(terminalList.terminals, 'terminals').filter(item => typeof item.tabId === 'string' && tabIds.includes(item.tabId));
+    if (terminals.length > 1) throw new Error(`Multiple Orca coordinator terminals match ${title}`);
+    const terminal = terminals[0] ?? entity((await this.command('terminal', 'create', '--worktree', worktree, '--title', title)).terminal, 'terminal');
+    const caller = field(terminal, 'handle');
+    save({ repoId, caller });
+    const objective = `Pod project ${projectId} (${repository.toLowerCase()})`;
+    const runs = [];
+    let cursor: string | undefined;
+    do {
+      const page = await this.command('orchestration', 'run-list', '--full', ...(cursor ? ['--cursor', cursor] : []));
+      runs.push(...rows(page.runs, 'runs').filter(run => run.objective === objective));
+      cursor = typeof page.nextCursor === 'string' && page.nextCursor !== cursor ? page.nextCursor : undefined;
+    } while (cursor);
+    if (runs.length > 1) throw new Error(`Multiple Orca Runs match ${objective}`);
+    const run = runs[0] ?? entity((await this.command('orchestration', 'run-create', '--objective', objective, '--from', caller, '--full')).run, 'run');
+    const runId = field(run, 'id');
+    if (runs[0] && runs[0].coordinator_handle !== caller) await this.command('orchestration', 'run-use', '--id', runId, '--from', caller, '--full');
+    const resources = { repoId, caller, runId };
+    save(resources);
+    return resources;
+  }
+
+  async ensureTask(project: ProjectResources, input: { title: string; spec: string }): Promise<string> {
+    const result = await this.command('orchestration', 'task-create', '--task-title', required(input.title, 'title', 200), '--spec', required(input.spec, 'spec', 16384, true), '--run', project.runId, '--from', project.caller, '--full');
+    return field(entity(result.task, 'task'), 'id');
+  }
+
+  private async codexWorkerCommand(path: string, model?: string) {
+    const codex = Bun.which('codex');
+    if (!codex) throw new OrcaAdapterError('worker_preflight', 'Codex CLI is not installed');
+    const codexArgs = ['--no-daemon', '--sandbox', 'workspace-write', '--ask-for-approval', 'never', '--disable', 'apps', '--disable', 'plugins', '--disable', 'hooks', '--disable', 'remote_plugin', '-c', 'check_for_update_on_startup=false', '-c', 'sandbox_workspace_write.network_access=false', '-c', 'sandbox_workspace_write.writable_roots=[]', '-c', 'shell_environment_policy.inherit="none"', '-c', 'agents.enabled=false', '-c', 'web_search="disabled"'];
+    const servers = async () => {
+      const { stdout } = await execFileAsync(codex, [...codexArgs, 'mcp', 'list', '--json'], { cwd: path, timeout: 5000 });
+      return rows(JSON.parse(stdout), 'Codex MCP servers');
+    };
+    try {
+      const { stdout } = await execFileAsync('git', ['-C', path, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { timeout: 5000 });
+      const repositoryRoot = dirname(stdout.trim());
+      const roots = [...new Set([path, repositoryRoot])];
+      for (const root of roots) {
+        if (await lstat(resolve(root, '.codex'), { throwIfNoEntry: false })) throw new Error('Pod workers require a checkout without project-level Codex configuration');
+      }
+      codexArgs.push('-c', `projects={${roots.map(root => `${JSON.stringify(root)}={trust_level="trusted"}`).join(',')}}`);
+      if (model) codexArgs.push('--model', required(model, 'model', 80));
+      for (const server of await servers()) {
+        const serverName = field(server, 'name');
+        if (!/^[\w-]+$/.test(serverName)) throw new Error('Unexpected Codex MCP server name');
+        codexArgs.push('-c', `mcp_servers.${serverName}.enabled=false`);
+      }
+      if ((await servers()).some(server => server.enabled !== false)) throw new Error('Codex MCP servers could not be disabled');
+      return ['exec', ...[codex, ...codexArgs].map(value => `'${value.replaceAll("'", "'\\''")}'`)].join(' ');
+    } catch (error) {
+      throw new OrcaAdapterError('worker_preflight', `Codex worker configuration failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  async dispatchWorker(project: ProjectResources, taskId: string, name: string, model?: string, retryOf?: string): Promise<{ dispatchId: string; worktree: string }> {
+    const repo = `id:${project.repoId}`;
+    const listing = await this.command('worktree', 'list', '--repo', repo);
+    if (listing.truncated === true) throw new Error('Orca worktree listing was truncated');
+    const worktree = rows(listing.worktrees, 'worktrees').find(item => item.branch === `refs/heads/${name}`)
+      ?? entity((await this.command('worktree', 'create', '--name', name, '--branch', name, '--repo', repo, '--no-parent', '--setup', 'skip')).worktree, 'worktree');
+    const path = field(worktree, 'path');
+    if (await lstat(`${path}/${workerReport}`, { throwIfNoEntry: false })) throw new Error('Worker report path already exists in the worktree');
+    const command = await this.codexWorkerCommand(path, model);
+    const terminal = entity((await this.command('terminal', 'create', '--worktree', `id:${field(worktree, 'id')}`, '--title', name, '--command', command)).terminal, 'worker terminal');
+    const handle = field(terminal, 'handle');
+    await this.command('terminal', 'wait', '--terminal', handle, '--for', 'tui-idle', '--timeout-ms', '20000');
+    const result = await this.command('orchestration', 'worker-start', '--task', taskId, '--run', project.runId, '--from', project.caller, '--terminal', handle, '--timeout-ms', '55000', '--full', ...(retryOf ? ['--retry-of', retryOf] : []));
+    const dispatchId = typeof result.dispatchId === 'string' ? result.dispatchId : record(result.dispatch) ? field(result.dispatch, 'id') : undefined;
+    if (!dispatchId) throw new OrcaAdapterError('unavailable', `Orca worker-start returned no dispatch ID (stage: ${String(result.failedStage ?? result.stage ?? result.state)})`);
+    return { dispatchId, worktree: path };
+  }
+
+  async getExecutionStatus(worker: WorkerRun): Promise<{ state: 'succeeded' | 'failed'; evidence: WorkerEvidence } | undefined> {
+    if (!worker.dispatchId || !worker.taskId) return;
+    const result = await this.command('orchestration', 'task-list', '--run', worker.runId, '--full');
+    const task = rows(result.tasks, 'tasks').find(task => task.id === worker.taskId);
+    if (typeof task?.result === 'string') {
+      let report: unknown;
+      try { report = JSON.parse(task.result); } catch { report = undefined; }
+      if (record(report) && report.provenance === 'worker_report') return { state: report.outcome === 'succeeded' ? 'succeeded' : 'failed', evidence: { kind: 'worker_done', report } };
+      if (record(report) && report.provenance === 'pod_worker_report' && report.dispatchId === worker.dispatchId && (report.outcome === 'succeeded' || report.outcome === 'failed')) {
+        return { state: report.outcome, evidence: { kind: 'worker_report', report } };
+      }
+    }
+    const report = worker.worktree && await readWorkerReport(worker.worktree);
+    const status = await this.command('orchestration', 'worker-show', '--dispatch', worker.dispatchId, '--full');
+    const projection = entity(status.projection, 'worker projection');
+    const stage = entity(projection.stage, 'worker stage');
+    const liveness = entity(projection.liveness, 'worker liveness');
+    const exact = record(status.observation) && status.observation.exactWorker === true;
+    if (report && ((exact && stage.activity === 'done') || liveness.verdict === 'exited')) {
+      return { state: report.outcome, evidence: { kind: 'worker_report', report: { provenance: 'pod_worker_report', dispatchId: worker.dispatchId, ...report } } };
+    }
+    if (liveness.verdict === 'exited') return { state: 'failed', evidence: { kind: 'worker_failure', report: stage.detail ?? 'Worker exited without a report' } };
+  }
   ensureBot(): never { return this.unsupported('ensureBot'); }
   invokeBot(): never { return this.unsupported('invokeBot'); }
-  ensureTask(): never { return this.unsupported('ensureTask'); }
-  dispatchWorker(): never { return this.unsupported('dispatchWorker'); }
   ensureAutomation(): never { return this.unsupported('ensureAutomation'); }
-  getExecutionStatus(): never { return this.unsupported('getExecutionStatus'); }
   cancelExecution(): never { return this.unsupported('cancelExecution'); }
+}
+
+async function readWorkerReport(path: string): Promise<{ outcome: 'succeeded' | 'failed'; summary: string } | undefined> {
+  let file;
+  try { file = await open(`${path}/${workerReport}`, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.size > 8192) throw new Error('Invalid Pod worker report file');
+    const buffer = Buffer.alloc(8193);
+    const { bytesRead } = await file.read(buffer);
+    if (bytesRead === buffer.length) throw new Error('Pod worker report exceeds size limit');
+    let report: unknown;
+    try { report = JSON.parse(buffer.toString('utf8', 0, bytesRead)); } catch { return; }
+    if (!record(report) || (report.outcome !== 'succeeded' && report.outcome !== 'failed') || typeof report.summary !== 'string' || !report.summary.trim()) throw new Error('Invalid Pod worker report');
+    return { outcome: report.outcome, summary: report.summary };
+  } finally { await file.close(); }
 }

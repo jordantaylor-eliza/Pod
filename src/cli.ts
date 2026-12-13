@@ -6,6 +6,7 @@ import { pollGithubIssues } from "./beat";
 import { OrcaAdapter } from "./orca";
 import { startGateway } from "./gateway";
 import { tick } from "./scheduler";
+import { deployProject, dispatchIssues, listWorkers, syncWorkers } from "./orchestrator";
 
 const args = process.argv.slice(2);
 const json = args.includes("--json");
@@ -15,7 +16,8 @@ const help = `Usage: pod [--help] [--version] [--json] <command>
 Commands:
   project plan <manifest>          Validate and preview a project manifest
   project register <manifest>      Register a draft project (no deployment)
-  project deploy <manifest>        Deployment is unavailable until Orca is supported
+  project deploy <id> [--dry-run]  Provision an approved project in local Orca
+  project dispatch <id>            Dispatch workers for stored GitHub issues
   project status <id>              Show a project
   project pause|resume|archive <id> Change lifecycle state
   projects list                    List projects
@@ -26,6 +28,8 @@ Commands:
   events list [project]            List persisted events
   beat poll <project> <owner/repo> Poll configured GitHub issues once
   beat tick                        Poll due configured sources for active projects
+  workers list [project]           List stored worker runs and completion evidence
+  workers sync [project]           Collect worker results from Orca
   messages send <from> <to> <subject> <body>
   messages list [project]          List durable messages
   messages deliver <id> <recipient> Record a delivery attempt (maximum 3)
@@ -53,19 +57,25 @@ try {
     output({ listening: `http://127.0.0.1:${server.port}` });
   }
   else if (words.length === 2 && words[0] === "orca" && words[1] === "projects") { output(await new OrcaAdapter().listProjects()); }
-  else if (words.length === 1 && words[0] === "doctor") { output(await new OrcaAdapter().health()); }
+  else if (words.length === 1 && words[0] === "doctor") { const adapter = new OrcaAdapter(); output({ ...await adapter.health(), adapter: (await adapter.discoverCapabilities()).adapter }); }
   else {
     const command = `${words[0]} ${words[1] ?? ""}`;
     if (command === "project plan") {
       requireCount(3); const project = readManifest(arg(2));
-      output({ projectId: project.id, name: project.name, valid: true, actions: ["register draft"], deploymentAvailable: false });
-    } else if (command === "project deploy") {
-      requireCount(3); readManifest(arg(2)); throw new Error("Project deployment is unavailable: Orca provisioning and the human approval gate are not implemented");
+      output({ projectId: project.id, name: project.name, valid: true, actions: ["register draft", "request deployment approval"] });
     } else {
       const store = new Store();
       try {
         switch (command) {
           case "project register": { requireCount(3); const project = readManifest(arg(2)); store.register(project); output(store.project(project.id)); break; }
+          case "project deploy": {
+            const dryRun = words[3] === "--dry-run";
+            requireCount(dryRun ? 4 : 3);
+            output(await deployProject(store, new OrcaAdapter(), arg(2), { dryRun })); break;
+          }
+          case "project dispatch": requireCount(3); output(await dispatchIssues(store, new OrcaAdapter(), arg(2))); break;
+          case "workers list": if (words.length > 3) throw new Error("Wrong number of arguments"); output(listWorkers(store, words[2])); break;
+          case "workers sync": if (words.length > 3) throw new Error("Wrong number of arguments"); output(await syncWorkers(store, new OrcaAdapter(), words[2])); break;
           case "beat tick": requireCount(2); output(await tick(store, { token: process.env.GITHUB_TOKEN })); break;
           case "beat poll": {
             requireCount(4);
@@ -87,7 +97,7 @@ try {
           }
           case "events list": if (words.length > 3) throw new Error("Wrong number of arguments"); output(store.events(words[2])); break;
           case "projects list": requireCount(2); output(store.projects()); break;
-          case "project status": { requireCount(3); const project = store.project(arg(2)); if (!project) throw new Error(`Unknown project: ${arg(2)}`); output(project); break; }
+          case "project status": { requireCount(3); const project = store.project(arg(2)); if (!project) throw new Error(`Unknown project: ${arg(2)}`); output({ ...project, provisioning: store.provisioningRuns(project.id).map(run => ({ ...run, resources: JSON.parse(run.resources) })) }); break; }
           case "project pause": requireCount(3); store.setState(arg(2), "paused"); output(store.project(arg(2))); break;
           case "project resume": requireCount(3); store.setState(arg(2), "active"); output(store.project(arg(2))); break;
           case "project archive": requireCount(3); store.setState(arg(2), "archived"); output(store.project(arg(2))); break;

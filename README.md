@@ -1,8 +1,8 @@
 # Pod
 
-Pod is a local-first coordination layer for projects and agents. The draft [specification](SPEC.md) describes Atlas, project orchestrators, Beat, workers, and an Orca-backed execution runtime. The current implementation is an early local foundation: it validates and registers project manifests, stores project records, messages and dependencies in SQLite, and exposes them through a Bun CLI.
+Pod is a local-first coordination layer for projects and agents. The draft [specification](SPEC.md) describes Atlas, project orchestrators, Beat, workers, and an Orca-backed execution runtime. The Bun CLI registers manifests, manages approvals, provisions local Orca projects, and dispatches scoped Codex workers for GitHub issues. SQLite stores project state, events, worker results, messages and dependencies.
 
-Pod does not yet deploy projects or run agents. The loopback gateway supports scoped project reads and message send and acknowledgment. Automatic monitoring, durable event delivery, and enforced human approval gates are not implemented. A one-shot GitHub issue poller is available. The CLI is a trusted local human interface, not an authenticated agent interface. Orca support is being investigated; registering a project does not provision an Orca resource.
+The loopback gateway supports scoped project reads, message sends and acknowledgments. The CLI is intended for a trusted local operator. Polling, dispatch, and result collection run as explicit CLI commands.
 
 ## Getting started
 
@@ -18,17 +18,38 @@ bun run src/cli.ts project status example-project
 bun run src/cli.ts status
 ```
 
-Run `bun run src/cli.ts --help` for a command overview.
-
-The example is a draft manifest, with a placeholder repository and credential reference. The current validator checks the API version, kind, project identity, orchestrator fields, execution limits, policies, and desired lifecycle state. It does not validate credentials or provision resources. Registration stores the manifest as a draft; registering the same ID updates its stored manifest without creating another project. `project deploy` returns an error until provisioning and its approval gate are implemented.
+The example has a placeholder repository and credential reference. Registration stores a manifest as a draft. Registering a changed manifest brings the project back to draft and requires an approval for that manifest.
 
 Commands return JSON, and `--json` is accepted. Errors go to standard error and return a nonzero exit code. Use `--help` for the command list. The package also declares `pod` as an executable when installed with Bun.
 
-## GitHub issue polling
+## Deploy a project to Orca
 
-After registering a manifest that lists a repository under `spec.integrations.github.repositories`, run `bun run src/cli.ts beat poll <project-id> <owner/repo>` to poll its issues once. Set `GITHUB_TOKEN` if the repository requires authentication. `bun run src/cli.ts events list [project-id]` shows stored issue events. `beat tick` performs one due-source pass for active projects; it does not run automatically. The poller persists a cursor and deduplicates issue updates; it does not route events to an orchestrator. The example repository is a placeholder.
+Start the local Orca runtime and use `pod doctor` to check available operations. Deployment currently supports a Codex project with one GitHub repository and desired state `active`. Set `POD_ORCA_REPO_PATH` to an existing local checkout of that repository, or run the commands from the checkout root. The checkout's configured `origin` must use a canonical `github.com` URL.
 
-`bun run src/cli.ts doctor` reports the local Orca runtime's health and detected adapter support. `bun run src/cli.ts orca projects` lists durable Orca project identities without registering them in Pod.
+```sh
+pod project register projects/pod.yaml
+pod project deploy pod --dry-run --json
+pod approvals request pod deploy
+pod approvals resolve <approval-id> approved
+pod project deploy pod --json
+pod project status pod
+```
+
+The most recent `deploy` request for the project and exact manifest must be approved. A dry run shows the plan without requiring approval or calling Orca. Refused deployments return a nonzero exit code and write an audit entry. Deployment registers the local checkout in Orca and reconciles a coordinator terminal and orchestration Run. `project status` shows partial provisioning progress and any failure. Repeating a successful deployment for the same manifest returns the existing resources. `pod orca projects` lists durable Orca projects.
+
+## Process GitHub issues
+
+```sh
+GITHUB_TOKEN="$(gh auth token)" pod beat tick
+pod events list pod
+pod project dispatch pod
+pod workers sync pod
+pod workers list pod
+```
+
+`beat tick` polls due sources for active projects. `beat poll <project-id> <owner/repo>` polls a configured repository immediately. Beat persists its cursor and deduplicates updates. The Pod manifest selects open issues whose title begins with `[pod-e2e]`. `project dispatch` reads stored events for an active deployment and creates at most one native task per issue, within `spec.execution.maxConcurrentWorkers`.
+
+Pod sends issue content as untrusted JSON alongside fixed acceptance criteria. It starts Codex in a dedicated Orca worktree with local workspace write access, no shell network access, and connectors disabled. The checkout must be free of project-level Codex configuration. A human reviews and publishes the worker's changes. `workers sync` collects results, and `workers list` shows the recorded Orca task, dispatch, and completion evidence. A start whose outcome is uncertain holds its worker slot for inspection.
 
 ## Local gateway
 
@@ -53,9 +74,9 @@ The MCP tools are `pod_list_projects`, `pod_get_project`, and, for project princ
 
 `messages send <from> <to> <subject> <body>` creates a pending message between registered projects; `messages list [project]` lists messages and `messages ack <id> <recipient>` acknowledges one. `dependencies create <project> <depends-on> <description>`, `dependencies list`, and `dependencies resolve <id>` maintain project dependencies. Cross-project messages and dependencies require `allowCrossProjectAccess: true` in both registered manifests. This policy check is not caller authentication or a security boundary.
 
-`approvals request <project> <action>`, `approvals list`, and `approvals resolve <id> <approved|rejected>` record local decisions, and `audit list` displays local audit records. These records do not authorize deployment or other external actions.
+`approvals request <project> <action>`, `approvals list`, and `approvals resolve <id> <approved|rejected>` record local decisions. The action `deploy` gates project provisioning in Orca. `audit list` displays local audit records.
 
-`project pause`, `project resume`, and `project archive` update stored lifecycle state subject to state checks. Deployment is unavailable, so registering a draft alone does not make an active project. These commands do not control external processes.
+`project pause`, `project resume`, and `project archive` update lifecycle state and govern subsequent polling and dispatch. Workers already dispatched continue in Orca.
 
 SQLite state uses `POD_DB` when set, followed by the legacy `FLEET_DB`. Without either variable, Pod uses an existing `~/.pod/pod.sqlite`, then an existing `~/.fleet/fleet.sqlite`, or creates `~/.pod/pod.sqlite` if neither exists. Existing `fleet/v1alpha1` manifests remain valid; new manifests should use `pod/v1alpha1`. Messages and project records persist across CLI invocations. Protect the local database from other users.
 
@@ -66,4 +87,4 @@ bun run typecheck
 bun test
 ```
 
-The POC in the specification also requires actual Orca provisioning and execution, live issue detection validation, independent monitoring, authorization, complete restart recovery, and an Atlas briefing. These remain unverified until their corresponding integrations and end-to-end workflows exist. The spec's Node.js/pnpm stack is a proposed default; this repository uses Bun and TypeScript.
+The [specification](SPEC.md) tracks the remaining POC acceptance criteria. This repository uses Bun and TypeScript.
