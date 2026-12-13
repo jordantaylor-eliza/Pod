@@ -55,7 +55,7 @@ function fixture() {
   return { dir, db, registerAndApprove, cli, json, deploymentArgs, deploymentEnv, accept, orcaState };
 }
 
-test.skip("three approved manifests share a template and retain independent Orca and Beat resources (red-test-AC-1-3)", async () => {
+test("three approved manifests share a template and retain independent Orca and Beat resources", async () => {
   const f = fixture();
   const deploy = (id: string) => f.json(f.deploymentArgs(id), f.deploymentEnv(id));
   const status = (id: string) => f.json(["project", "status", id]);
@@ -154,7 +154,7 @@ test.skip("three approved manifests share a template and retain independent Orca
   } finally { rmSync(f.dir, { recursive: true, force: true }); }
 });
 
-test.skip("unknown template versions and unsupported offers fail before provisioning Orca resources (red-test-AC-3)", () => {
+test("unknown template versions and unsupported offers fail before provisioning Orca resources", () => {
   const f = fixture();
   try {
     const path = join(f.dir, "unknown-version.yaml");
@@ -172,7 +172,7 @@ test.skip("unknown template versions and unsupported offers fail before provisio
   } finally { rmSync(f.dir, { recursive: true, force: true }); }
 });
 
-test.skip("an unreadable offer receipt never creates a second card and still reconciles an accepted bot (red-test-AC-2-3)", () => {
+test("an unreadable offer receipt never creates a second card and still reconciles an accepted bot", () => {
   const f = fixture();
   try {
     f.registerAndApprove("alpha");
