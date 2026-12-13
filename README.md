@@ -18,6 +18,8 @@ bun run src/cli.ts project status example-project
 bun run src/cli.ts status
 ```
 
+Run `bun run src/cli.ts --help` for a command overview.
+
 The example is a draft manifest, with a placeholder repository and credential reference. The current validator checks the API version, kind, project identity, orchestrator fields, execution limits, policies, and desired lifecycle state. It does not validate credentials or provision resources. Registration stores the manifest as a draft; registering the same ID updates its stored manifest without creating another project. `project deploy` returns an error until provisioning and its approval gate are implemented.
 
 Commands return JSON, and `--json` is accepted. Errors go to standard error and return a nonzero exit code. Use `--help` for the command list. The package also declares `pod` as an executable when installed with Bun.
